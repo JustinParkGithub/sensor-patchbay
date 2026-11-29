@@ -1,6 +1,9 @@
 import math
+import signal
 import sys
+import threading
 import time
+from pynput import keyboard
 from pynput.mouse import Controller
 import serial
 
@@ -15,6 +18,11 @@ BAUD_RATE = 115200
 # Sensitivity and Deadzone
 SENSITIVITY = 0.35  # Multiplier for degrees/second -> pixels
 DEADZONE = 1.5  # Minimum degrees/second to prevent drift
+
+# Hotkeys (using character keys so they work globally without focus)
+PAUSE_KEY = keyboard.Key.space  # Clutch: pause/unpause cursor movement
+CENTER_KEY_CHAR = "r"  # Reset cursor to center of primary screen
+QUIT_KEY = keyboard.Key.esc  # Alternative clean exit key
 
 # Kalman Filter Tuning Parameters
 # - Increase R_MEAS (e.g., 8.0 - 20.0) for heavier smoothing / less jitter
@@ -41,12 +49,11 @@ class KinematicKalman1D:
     self.q_rate = q_rate
     self.q_accel = q_accel
     self.r_meas = r_meas
+    self.reset()
 
-    # State estimate: [rate, accel]
+  def reset(self):
     self.rate = 0.0
     self.accel = 0.0
-
-    # 2x2 Error covariance matrix P
     self.p00 = 1.0
     self.p01 = 0.0
     self.p10 = 0.0
@@ -106,14 +113,71 @@ def apply_soft_deadzone(value: float, deadzone: float) -> float:
   return math.copysign(abs(value) - deadzone, value)
 
 
-def main():
+def get_screen_center() -> tuple[int, int]:
+  """Returns (center_x, center_y) of the primary display on macOS."""
   try:
-    ser = serial.Serial(PORT, BAUD_RATE, timeout=1.0)
+    import Quartz
+
+    bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    return int(bounds.size.width / 2), int(bounds.size.height / 2)
+  except Exception:
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    w, h = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.destroy()
+    return w // 2, h // 2
+
+
+def main():
+  stop_event = threading.Event()
+  paused_event = threading.Event()
+  center_requested = threading.Event()
+
+  # Reliable Ctrl+C handling on macOS even when blocked inside serial I/O
+  def handle_sigint(signum, frame):
+    stop_event.set()
+
+  signal.signal(signal.SIGINT, handle_sigint)
+  signal.signal(signal.SIGTERM, handle_sigint)
+
+  # Global keyboard listener for Pause/Clutch, Recenter, and Quit
+  def on_press(key):
+    if stop_event.is_set():
+      return False
+
+    if key == PAUSE_KEY:
+      if paused_event.is_set():
+        paused_event.clear()
+        print("[RESUMED] Mouse tracking active.")
+      else:
+        paused_event.set()
+        print("[PAUSED]  Mouse lifted (tracking paused).")
+    elif key == QUIT_KEY:
+      print("[QUIT]    Esc pressed.")
+      stop_event.set()
+      return False
+    else:
+      try:
+        if key.char and key.char.lower() == CENTER_KEY_CHAR:
+          center_requested.set()
+      except AttributeError:
+        pass
+
+  listener = keyboard.Listener(on_press=on_press)
+  listener.start()
+
+  try:
+    # Short timeout (0.05s) ensures serial.readline() never blocks Ctrl+C exit
+    ser = serial.Serial(PORT, BAUD_RATE, timeout=0.05)
     time.sleep(2)  # Wait for serial reset
     ser.reset_input_buffer()
-    print(f"Connected to {PORT}. Press Ctrl+C in terminal to stop.")
+    print(f"Connected to {PORT}.")
+    print("Controls: [SPACE] Pause/Resume | [R] Center Cursor | [ESC / Ctrl+C] Quit")
   except serial.SerialException as e:
     print(f"Error opening serial port: {e}")
+    listener.stop()
     sys.exit(1)
 
   # Separate Kalman filter per screen axis
@@ -128,11 +192,25 @@ def main():
   rem_x = 0.0
   rem_y = 0.0
 
+  screen_center = get_screen_center()
+  was_paused = False
   last_time = time.perf_counter()
 
-  while True:
-    try:
-      raw_line = ser.readline().decode("utf-8", errors="ignore").strip()
+  try:
+    while not stop_event.is_set():
+      # Handle center cursor request immediately
+      if center_requested.is_set():
+        center_requested.clear()
+        rem_x = 0.0
+        rem_y = 0.0
+        mouse.position = screen_center
+        print(f"[CENTER]  Cursor moved to {screen_center}.")
+
+      try:
+        raw_line = ser.readline().decode("utf-8", errors="ignore").strip()
+      except serial.SerialException:
+        break
+
       if not raw_line or raw_line.startswith(
           ("aX", "[", "Failed", "Re-init", "Accelerometer")
       ):
@@ -142,15 +220,17 @@ def main():
       if len(parts) != 6:
         continue
 
-      # aX, aY, aZ (g), gX, gY, gZ (deg/s)
-      ax, ay, az, gx, gy, gz = map(float, parts)
+      try:
+        # aX, aY, aZ (g), gX, gY, gZ (deg/s)
+        ax, ay, az, gx, gy, gz = map(float, parts)
+      except ValueError:
+        continue
 
       now = time.perf_counter()
       dt = now - last_time
       last_time = now
 
-      # Update gyro bias slowly when IMU is stationary (~1g total acceleration
-      # and minimal rotation across all 3 axes)
+      # Continue updating gyro bias when IMU is stationary even while paused
       accel_mag = math.sqrt(ax * ax + ay * ay + az * az)
       is_stationary = (
           abs(accel_mag - 1.0) < GRAVITY_TOLERANCE
@@ -162,8 +242,19 @@ def main():
         bias_gx = (1.0 - BIAS_ALPHA) * bias_gx + BIAS_ALPHA * gx
         bias_gy = (1.0 - BIAS_ALPHA) * bias_gy + BIAS_ALPHA * gy
 
+      # Clutch / Pause check: drain serial buffer cleanly without moving mouse
+      if paused_event.is_set():
+        if not was_paused:
+          kf_x.reset()
+          kf_y.reset()
+          rem_x = 0.0
+          rem_y = 0.0
+          was_paused = True
+        continue
+      else:
+        was_paused = False
+
       # Bias-corrected raw angular rates mapped to screen axes
-      # (Matching starter code: screen X <- -gx, screen Y <- -gy)
       raw_rate_x = -(gx - bias_gx)
       raw_rate_y = -(gy - bias_gy)
 
@@ -185,15 +276,11 @@ def main():
       if move_x != 0 or move_y != 0:
         rem_x -= move_x
         rem_y -= move_y
-        mouse.move(move_x, move_y)
+        mouse.move(-move_y, move_x)
 
-    except ValueError:
-      continue
-    except KeyboardInterrupt:
-      print("\nStopped by user.")
-      break
-
-  ser.close()
+  finally:
+    print("\nShutting down cleanly...")
+    listener.stop()
 
 
 if __name__ == "__main__":
