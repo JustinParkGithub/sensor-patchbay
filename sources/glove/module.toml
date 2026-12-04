@@ -1,0 +1,4 @@
+python = ["pyserial>=3.5"]
+system = [
+  "flash firmware. Auto serial detection not supported"
+]
