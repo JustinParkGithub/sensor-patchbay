@@ -16,7 +16,7 @@ from sources.base import Source
 # =============================================================================
 # Configuration
 # =============================================================================
-PORT = "/dev/cu.usbmodem2101"  # Replace with your Arduino port
+PORT = "/dev/cu.usbmodem2101"  # only used by the standalone main(); the source auto-detects
 BAUD_RATE = 115200
 
 # Sensitivity and Deadzone
@@ -44,13 +44,57 @@ PORTS = [
     PortSpec("bend.2", SCALAR, "bend.2 (A2)", "flex", "", "0 flat .. 1 fully bent"),
     PortSpec("bend.3", SCALAR, "bend.3 (A3)", "flex", "", "0 flat .. 1 fully bent"),
     PortSpec("bend.max", SCALAR, "bend.max", "derived", "", "most-bent of the four channels"),
-    PortSpec("move.x", SCALAR, "move.x", "tof", "", "Gyro's x aided with accel"),
-    PortSpec("move.y", SCALAR, "move.y", "tof", "", "Gyro's y aided with accel"),
-    PortSpec("move.z", SCALAR, "move.z", "tof", "", "Gyro's z aided with accel"),
+    PortSpec("move.x", SCALAR, "move.x", "imu", "deg/s", "Kalman-filtered gyro x rate (bias-corrected, deadzoned)"),
+    PortSpec("move.y", SCALAR, "move.y", "imu", "deg/s", "Kalman-filtered gyro y rate (bias-corrected, deadzoned)"),
+    PortSpec("move.z", SCALAR, "move.z", "imu", "deg/s", "Kalman-filtered gyro z rate (bias-corrected, deadzoned)"),
 ]
 
 ADC_MAX = 1023.0          # 10-bit ADC full scale
 N_CHANNELS = 4            # A0, A1, A2, A3
+
+
+def _as_bool(v) -> bool:
+    """Coerce a CLI arg to bool. ``bool("0")`` is True, so parse the string."""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+# USB-UART chips found on typical Nano clones, for port auto-detection.
+_KNOWN_VID_PID = {
+    (0x1A86, 0x7523),  # CH340
+    (0x0403, 0x6001),  # FTDI FT232
+    (0x10C4, 0xEA60),  # CP2102/CP2104
+    (0x2341, 0x0043),  # genuine Arduino Uno/Nano (some clones)
+}
+_ARDUINO_VID = 0x2341     # boards with native USB (Nano 33, Uno R4, ...) vary PID
+
+
+def _autodetect_port():
+    import serial.tools.list_ports as list_ports
+    candidates = list(list_ports.comports())
+    for p in candidates:
+        if (p.vid, p.pid) in _KNOWN_VID_PID:
+            return p.device
+    for p in candidates:
+        if p.vid == _ARDUINO_VID or "arduino" in (p.description or "").lower():
+            return p.device
+    for p in candidates:  # macOS native-USB CDC devices, e.g. /dev/cu.usbmodem2101
+        if "usbmodem" in (p.device or ""):
+            return p.device
+    raise RuntimeError(
+        "no Arduino-like serial port found; pass one explicitly, e.g. "
+        "--source kglove:port=/dev/ttyACM0 (Linux), COM3 (Windows), "
+        "/dev/cu.usbmodem2101 (macOS)")
+
+# Combined sketch frame: 11 comma-separated values per line.
+#   [0:6]  ax, ay, az (g), gx, gy, gz (deg/s)
+#   [6:10] bend A0..A3 raw ADC counts
+#   [10]   unused here
+N_FIELDS = 11
+IMU_SLICE = slice(0, 6)
+BEND_SLICE = slice(6, 6 + N_CHANNELS)
+BANNER_PREFIXES = ("aX", "[", "Failed", "Re-init", "Accelerometer")
 
 @register_source
 class KalmanGlove(Source):
@@ -67,12 +111,39 @@ class KalmanGlove(Source):
             return False, f"needs pyserial ({e})"
         return True
 
-    ARGS = { }
+    ARGS = {
+        "port": {"default": None, "type": str,
+                 "help": "serial device; auto-detected if omitted"},
+        "baud": {"default": BAUD_RATE, "type": int,
+                 "help": "must match Serial.begin() in the sketch"},
+        "autoscale": {"default": False, "type": _as_bool,
+                      "help": "map each bend channel to 0..1 from the min/max "
+                              "seen so far (else raw/1023)"},
+        # Kalman filter tuning (shared by all three gyro axes)
+        "q_rate": {"default": Q_RATE, "type": float,
+                   "help": "process noise variance for angular velocity"},
+        "q_accel": {"default": Q_ACCEL, "type": float,
+                    "help": "process noise variance for angular acceleration"},
+        "r_meas": {"default": R_MEAS, "type": float,
+                   "help": "measurement noise variance (gyro sensor noise)"},
+        "deadzone": {"default": DEADZONE, "type": float,
+                     "help": "soft deadzone on the filtered rate, deg/s"},
+        # Stationary gyro-bias calibration
+        "stationary_thresh": {"default": STATIONARY_GYRO_THRESH, "type": float,
+                              "help": "deg/s under which the IMU counts as still"},
+        "gravity_tol": {"default": GRAVITY_TOLERANCE, "type": float,
+                        "help": "allowed deviation from 1 g for the stillness check"},
+        "bias_alpha": {"default": BIAS_ALPHA, "type": float,
+                       "help": "adaptation rate for slow gyro bias drift"},
+    }
 
-    def __init__(self, port=PORT, baud=BAUD_RATE, autoscale=False):
+    def __init__(self, port=None, baud=BAUD_RATE, autoscale=False,
+                 q_rate=Q_RATE, q_accel=Q_ACCEL, r_meas=R_MEAS,
+                 deadzone=DEADZONE, stationary_thresh=STATIONARY_GYRO_THRESH,
+                 gravity_tol=GRAVITY_TOLERANCE, bias_alpha=BIAS_ALPHA):
         self._port_arg = port
         self._baud = baud
-        self._autoscale = bool(autoscale)
+        self._autoscale = _as_bool(autoscale)
         self._ser = None
         self._ok = False
         self._lock = threading.Lock()
@@ -85,6 +156,16 @@ class KalmanGlove(Source):
         self._unparsed = 0      # consecutive non-empty lines that didn't parse
         self._warned_format = False
 
+        # IMU filtering state (one Kalman filter per gyro axis)
+        self._kf = [KinematicKalman1D(q_rate=float(q_rate), q_accel=float(q_accel),
+                                      r_meas=float(r_meas)) for _ in range(3)]
+        self._deadzone = float(deadzone)
+        self._stationary_thresh = float(stationary_thresh)
+        self._gravity_tol = float(gravity_tol)
+        self._bias_alpha = float(bias_alpha)
+        self._bias = [0.0, 0.0, 0.0]
+        self._last_t = None
+
         import serial  # raises ImportError if pyserial isn't installed
         self._serial_mod = serial
         # Open eagerly so a bad --source arg fails fast instead of degrading
@@ -93,7 +174,7 @@ class KalmanGlove(Source):
 
     # ------------------------------------------------------------------
     def _open(self):
-        port = self._port_arg
+        port = self._port_arg or _autodetect_port()
         try:
             self._ser = self._serial_mod.Serial(port, self._baud, timeout=0.5)
         except self._serial_mod.SerialException as e:
@@ -174,36 +255,73 @@ class KalmanGlove(Source):
             return 0.0  # not enough travel seen yet to establish a range
         return (raw - lo) / (hi - lo)
 
+    def _parse(self, text: str):
+        """Return (imu6, bend4) from one combined-sketch line, or None."""
+        if not text or text.startswith(BANNER_PREFIXES):
+            return None
+        parts = text.split(",")
+        if len(parts) != N_FIELDS:
+            return None
+        try:
+            imu = tuple(float(x) for x in parts[IMU_SLICE])
+            bend = tuple(int(float(x)) for x in parts[BEND_SLICE])
+        except ValueError:
+            return None
+        return imu, bend
+
+    def _filter_imu(self, ax, ay, az, gx, gy, gz) -> list[float]:
+        """Bias-correct, Kalman-filter and deadzone the three gyro rates."""
+        now = time.perf_counter()
+        dt = 0.0 if self._last_t is None else now - self._last_t
+        self._last_t = now  # KinematicKalman1D clamps bad dt to 10 ms
+
+        gyro = (gx, gy, gz)
+        # Slow bias adaptation only while the hand is still: |a| ~ 1 g and all
+        # bias-corrected rates under the stationary threshold.
+        accel_mag = math.sqrt(ax * ax + ay * ay + az * az)
+        if (abs(accel_mag - 1.0) < self._gravity_tol
+                and all(abs(g - b) < self._stationary_thresh
+                        for g, b in zip(gyro, self._bias))):
+            a = self._bias_alpha
+            self._bias = [(1.0 - a) * b + a * g
+                          for g, b in zip(gyro, self._bias)]
+
+        out = []
+        for kf, g, b in zip(self._kf, gyro, self._bias):
+            rate = kf.update(-(g - b), dt)  # sign matches the mouse script
+            out.append(apply_soft_deadzone(rate, self._deadzone))
+        return out
+
     def _ingest(self, line: bytes):
         text = line.decode("ascii", "ignore").strip()
-        parts = text.split()  # sketch separates columns with runs of spaces
-        ints = None
-        if len(parts) == N_CHANNELS:
-            try:
-                ints = tuple(int(x) for x in parts)
-            except ValueError:
-                ints = None
-        if ints is None:
-            # Not a data frame. A '#'-prefixed banner is tolerated; anything else
+        frame = self._parse(text)
+        if frame is None:
+            # Not a data frame. Known banner lines are tolerated; anything else
             # that keeps coming means the wrong sketch or baud. Warn once (only
             # before we've ever seen a real frame) so the operator gets a pointer
             # instead of a silent stream of zeros.
-            if text:
+            if text and not text.startswith(BANNER_PREFIXES):
                 self._unparsed += 1
                 if (self._frames == 0 and self._unparsed >= 20
                         and not self._warned_format):
                     self._warned_format = True
-                    print(f"[bend4] receiving data on {self._port_arg} but no "
-                          f"line parses as four ints (got e.g. {text!r}). Wrong "
-                          f"sketch, or baud != {self._baud}? Upload "
-                          "sources/bend4/firmware/bend4_nano/bend4_nano.ino.")
+                    print(f"[kglove] receiving data on {self._port_arg} but no "
+                          f"line parses as {N_FIELDS} comma-separated values "
+                          f"(got e.g. {text!r}). Wrong sketch, or baud != "
+                          f"{self._baud}?")
             return  # a banner line or a torn frame; wait for the next one
         self._frames += 1
         self._unparsed = 0
 
-        vals = [self._normalise(i, raw) for i, raw in enumerate(ints)]
+        imu, bend = frame
+        mx, my, mz = self._filter_imu(*imu)
+
+        vals = [self._normalise(i, raw) for i, raw in enumerate(bend)]
         out = {f"bend.{i}": v for i, v in enumerate(vals)}
         out["bend.max"] = max(vals)
+        out["move.x"] = mx
+        out["move.y"] = my
+        out["move.z"] = mz
         with self._lock:
             self._latest = out
 

@@ -1,0 +1,63 @@
+{
+  "name": "guitar-keyboard",
+  "connections": [
+    {
+      "id": "g_e2",
+      "source": "guitar/string.E2",
+      "sink": "hid/key.left",
+      "enabled": true,
+      "chain": []
+    },
+    {
+      "id": "g_a2",
+      "source": "guitar/string.A2",
+      "sink": "hid/key.down",
+      "enabled": true,
+      "chain": []
+    },
+    {
+      "id": "g_d3",
+      "source": "guitar/string.D3",
+      "sink": "hid/key.up",
+      "enabled": true,
+      "chain": []
+    },
+    {
+      "id": "g_g3",
+      "source": "guitar/string.G3",
+      "sink": "hid/key.right",
+      "enabled": true,
+      "chain": []
+    },
+    {
+      "id": "g_b3",
+      "source": "guitar/string.B3",
+      "sink": "hid/key.space",
+      "enabled": true,
+      "chain": []
+    },
+    {
+      "id": "g_e4",
+      "source": "guitar/string.E4",
+      "sink": "hid/key.enter",
+      "enabled": true,
+      "chain": []
+    }
+  ],
+  "requires": [
+    {
+      "id": "guitar",
+      "kind": "source",
+      "types": [
+        "guitar"
+      ]
+    },
+    {
+      "id": "hid",
+      "kind": "sink",
+      "types": [
+        "hid"
+      ]
+    }
+  ]
+}

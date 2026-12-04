@@ -1,0 +1,10 @@
+# Guitar pitch from the ESP32 tuner sketch, over USB serial.
+kind = "source"
+description = "Guitar pitch from an ESP32 tuner (ADC + pitch detection) over USB serial: frequency, cents, note and open-string gates"
+version = "1.0.0"
+python = ["pyserial>=3.5"]   # imported as `serial`
+system = [
+  "flash firmware/esp32_tuner onto an original ESP32 (needs pitch.h beside it)",
+  "Linux: user in 'dialout' (or 'uucp') for /dev/ttyUSB* / /dev/ttyACM*",
+  "close the Arduino serial monitor first: only one program can hold the port",
+]

@@ -1,4 +1,5 @@
 python = ["pyserial>=3.5"]
 system = [
-  "flash firmware. Auto serial detection not supported"
+  "flash the combined glove firmware (11-value CSV frames at 115200)",
+  "Linux: your user in the `dialout` group for serial access",
 ]
